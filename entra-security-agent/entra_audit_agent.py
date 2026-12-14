@@ -9,16 +9,33 @@ import os
 import json
 import requests
 from dotenv import load_dotenv
-from openai import AzureOpenAI
+from openai import OpenAI
 
-load_dotenv()
+from pathlib import Path
 
-ai_client = AzureOpenAI(
-    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-    api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-    api_version="2024-12-01-preview"
-)
+
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(ENV_PATH, override=True)
+
+
+AZURE_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
+AZURE_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
 deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT")
+
+if not AZURE_ENDPOINT or not AZURE_API_KEY or not deployment:
+    raise ValueError("Azure OpenAI configuration is incomplete. Check your .env file.")
+
+base_url = AZURE_ENDPOINT.rstrip("/")
+
+if not base_url.endswith("/openai/v1"):
+    base_url += "/openai/v1"
+
+ai_client = OpenAI(
+    api_key=AZURE_API_KEY,
+    base_url=base_url + "/"
+)
+
+
 
 TENANT_ID = os.getenv("TENANT_ID")
 CLIENT_ID = os.getenv("CLIENT_ID")
@@ -323,54 +340,96 @@ def run_full_audit():
 
 # ---- Tool Definitions ----
 
+# ---- Tool Definitions for Responses API ----
+
 tools = [
     {
         "type": "function",
-        "function": {
-            "name": "audit_admin_accounts",
-            "description": "Audit admin role assignments for security issues: too many admins, "
-                           "service principals in admin roles, guest users with admin roles.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
+        "name": "audit_admin_accounts",
+        "description": (
+            "Audit admin role assignments for security issues: "
+            "too many admins, service principals in admin roles, "
+            "guest users with admin roles."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False
+        },
+        "strict": True
     },
     {
         "type": "function",
-        "function": {
-            "name": "audit_conditional_access",
-            "description": "Audit Conditional Access policies for gaps: missing MFA enforcement, "
-                           "no legacy auth blocking, disabled policies.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
+        "name": "audit_conditional_access",
+        "description": (
+            "Audit Conditional Access policies for gaps: missing MFA "
+            "enforcement, no legacy auth blocking, disabled policies."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False
+        },
+        "strict": True
     },
     {
         "type": "function",
-        "function": {
-            "name": "audit_service_principals",
-            "description": "Audit service principals for overprivileged permissions that could "
-                           "allow privilege escalation (e.g., RoleManagement.ReadWrite.Directory).",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
+        "name": "audit_service_principals",
+        "description": (
+            "Audit service principals for overprivileged permissions "
+            "that could allow privilege escalation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False
+        },
+        "strict": True
     },
     {
         "type": "function",
-        "function": {
-            "name": "audit_guest_users",
-            "description": "Audit guest (external) user accounts for risks: excessive count, "
-                           "stale/disabled accounts.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
+        "name": "audit_guest_users",
+        "description": (
+            "Audit guest user accounts for risks: excessive count "
+            "and stale or disabled accounts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False
+        },
+        "strict": True
     },
     {
         "type": "function",
-        "function": {
-            "name": "run_full_audit",
-            "description": "Run a comprehensive security audit of the entire Entra ID tenant, "
-                           "checking admin accounts, Conditional Access, service principals, "
-                           "and guest users at once.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }
+        "name": "run_full_audit",
+        "description": (
+            "Run a comprehensive Entra ID security audit covering "
+            "admin accounts, Conditional Access, service principals "
+            "and guest users."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False
+        },
+        "strict": True
     }
 ]
+
+available_functions = {
+    "audit_admin_accounts": audit_admin_accounts,
+    "audit_conditional_access": audit_conditional_access,
+    "audit_service_principals": audit_service_principals,
+    "audit_guest_users": audit_guest_users,
+    "run_full_audit": run_full_audit,
+}
+
 
 available_functions = {
     "audit_admin_accounts": audit_admin_accounts,
@@ -408,9 +467,11 @@ SECURITY KNOWLEDGE (use this to interpret findings):
 - Guest users in admin roles is almost always a misconfiguration."""
 
 
+
 def run_agent():
-    """Main agent loop for the audit agent."""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    """Main agent loop using the Azure OpenAI Responses API."""
+
+    previous_response_id = None
 
     print("Entra ID Security Audit Agent (type 'quit' to exit)")
     print("=" * 55)
@@ -420,48 +481,85 @@ def run_agent():
 
     while True:
         user_input = input("\nYou: ").strip()
+
         if user_input.lower() in ("quit", "exit"):
             break
+
         if not user_input:
             continue
 
-        messages.append({"role": "user", "content": user_input})
+        try:
+            request_args = {
+                "model": deployment,
+                "instructions": SYSTEM_PROMPT,
+                "input": user_input,
+                "tools": tools,
+                "tool_choice": "auto"
+            }
 
-        response = ai_client.chat.completions.create(
-            model=deployment,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto"
-        )
+            if previous_response_id:
+                request_args["previous_response_id"] = previous_response_id
 
-        response_message = response.choices[0].message
+            response = ai_client.responses.create(**request_args)
 
-        while response_message.tool_calls:
-            messages.append(response_message)
+            # Process function calls until the agent has a final answer.
+            while True:
 
-            for tool_call in response_message.tool_calls:
-                fn_name = tool_call.function.name
-                print(f"  [Running audit: {fn_name}...]")
+                tool_calls = [
+                    item for item in response.output
+                    if item.type == "function_call"
+                ]
 
-                fn = available_functions.get(fn_name)
-                result = fn() if fn else json.dumps({"error": f"Unknown: {fn_name}"})
+                if not tool_calls:
+                    break
 
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": result
-                })
+                tool_outputs = []
 
-            response = ai_client.chat.completions.create(
-                model=deployment,
-                messages=messages,
-                tools=tools,
-                tool_choice="auto"
-            )
-            response_message = response.choices[0].message
+                for tool_call in tool_calls:
+                    fn_name = tool_call.name
 
-        print(f"\nAgent: {response_message.content}")
-        messages.append(response_message)
+                    print(f"  [Running audit: {fn_name}...]")
+
+                    fn = available_functions.get(fn_name)
+
+                    if fn:
+                        try:
+                            result = fn()
+                        except Exception as error:
+                            result = json.dumps({
+                                "error": str(error)
+                            })
+                    else:
+                        result = json.dumps({
+                            "error": f"Unknown function: {fn_name}"
+                        })
+
+                    tool_outputs.append({
+                        "type": "function_call_output",
+                        "call_id": tool_call.call_id,
+                        "output": str(result)
+                    })
+
+                response = ai_client.responses.create(
+                    model=deployment,
+                    instructions=SYSTEM_PROMPT,
+                    previous_response_id=response.id,
+                    input=tool_outputs,
+                    tools=tools,
+                    tool_choice="auto"
+                )
+
+            print("\nAgent:")
+            print(response.output_text)
+
+            previous_response_id = response.id
+
+        except Exception as error:
+            print(f"\n[ERROR] {type(error).__name__}: {error}")
+
+
+if __name__ == "__main__":
+    run_agent()
 
 
 if __name__ == "__main__":

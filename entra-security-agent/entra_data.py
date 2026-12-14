@@ -10,7 +10,12 @@ import json
 import requests
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ".env"
+    )
+)
 
 # Read credentials from environment variables
 TENANT_ID = os.getenv("TENANT_ID")
